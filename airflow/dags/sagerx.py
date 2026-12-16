@@ -363,7 +363,46 @@ def _http_error_body(e):
     return body if isinstance(body, bytes) else b""
 
 
-def concurrent_api_calls(url, max_retries=3, initial_delay=1, is_retired=None):
+def _rate_limit_delay(e, n, initial_delay=1, max_delay=120):
+    """Seconds to wait after the n-th (0-based) HTTP 429.
+
+    Exponential backoff with jitter: a base of `initial_delay * 2**n` capped at
+    `max_delay`, then a random point in the upper half of it, so workers that
+    were limited together do not retry together. The server's own `Retry-After`
+    (delta-seconds or an HTTP date) is a FLOOR, never shortened by the jitter,
+    and is itself capped at `max_delay` so one bad header cannot park a worker
+    for an hour. A 429 read from a 200 body (see `fetch_json`) has no headers.
+    """
+    import random
+    base = min(initial_delay * (2 ** n), max_delay)
+    delay = random.uniform(base / 2.0, base)
+    headers = getattr(e, "headers", None)
+    value = None
+    try:
+        value = headers.get("Retry-After") if headers is not None else None
+    except Exception:
+        value = None
+    if value:
+        asked = None
+        try:
+            asked = float(str(value).strip())
+        except ValueError:
+            try:
+                import email.utils
+                import datetime
+                when = email.utils.parsedate_to_datetime(str(value))
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=datetime.timezone.utc)
+                asked = (when - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+            except Exception:
+                asked = None
+        if asked is not None and asked > 0:
+            delay = max(delay, min(asked, max_delay))
+    return delay
+
+
+def concurrent_api_calls(url, max_retries=3, initial_delay=1, is_retired=None,
+                         rate_limit_attempts=None):
     """
     Call the API for one URL, retrying on rate limits, server errors and
     transport errors. Returns {"url", "response"} on success, a
@@ -409,23 +448,43 @@ def concurrent_api_calls(url, max_retries=3, initial_delay=1, is_retired=None):
 
     ⚠ Every URL logged here goes through `redact_url`: the UMLS key rides in
     the query string.
+
+    HTTP 429 HAS ITS OWN BUDGET (2026-12-15). `rate_limit_attempts` (default:
+    `max_retries`) is how many times a rate-limited URL is tried, counted
+    apart from the 5xx / transport attempts, and each wait is
+    `_rate_limit_delay`: exponential backoff with jitter, floored by the
+    server's `Retry-After`. rxclass passes a larger budget, because 420 of
+    125,375 calls were still 429 after three tries on 2026-12-15 and a single
+    skip fails the whole run (see `_iter_concurrent_api_results`).
     """
     shown = redact_url(url)
-    for attempt in range(max_retries):
+    rate_budget = max_retries if rate_limit_attempts is None else rate_limit_attempts
+    rate_hits = 0
+    attempt = 0
+    while attempt < max_retries:
         try:
             response = fetch_json(url)
             return {"url": url, "response": response}
 
         except HTTPError as e:
             if e.code == 429:
-                # Exponential backoff for a rate limit, or for "Too Many
-                # Requests" returned inside a 200 body (see fetch_json).
-                delay = initial_delay * (2 ** attempt)
+                # Backoff with jitter, honouring Retry-After, for a rate limit
+                # or for "Too Many Requests" returned inside a 200 body (see
+                # fetch_json). Counted against its own budget, not `attempt`.
+                rate_hits += 1
+                if rate_hits >= rate_budget:
+                    logging.error(
+                        f"Rate limit (429) at {shown}. "
+                        f"Max retries reached ({rate_budget}). Skipping to the next concept."
+                    )
+                    return None
+                delay = _rate_limit_delay(e, rate_hits - 1, initial_delay)
                 logging.warning(
                     f"Rate limit (429) at {shown}. "
-                    f"Retrying in {delay} seconds... (Attempt {attempt+1}/{max_retries})"
+                    f"Retrying in {delay:.1f} seconds... (Attempt {rate_hits}/{rate_budget})"
                 )
                 time.sleep(delay)
+                continue
             elif 500 <= e.code <= 599:
                 # A server error is usually transient: retry, like a transport
                 # failure, and give up (fail the concept) only when it persists.
@@ -492,6 +551,8 @@ def concurrent_api_calls(url, max_retries=3, initial_delay=1, is_retired=None):
             )
             return None
 
+        attempt += 1
+
     # If we exhaust all retries, return None (concept failed)
     logging.error(f"Max retries reached for {shown}. Skipping to the next concept.")
     return None
@@ -503,7 +564,8 @@ _FETCH_CHUNK = 500
 
 
 def _iter_concurrent_api_results(url_list: list, is_retired=None,
-                                 max_retired_fraction=None, retired_urls=None):
+                                 max_retired_fraction=None, retired_urls=None,
+                                 max_workers=10, rate_limit_attempts=None):
     """
     Fetch every URL concurrently and YIELD each result as it arrives.
 
@@ -541,8 +603,9 @@ def _iter_concurrent_api_results(url_list: list, is_retired=None,
     retired = 0
     done = 0
     requested = len(url_list)
-    with ThreadPoolExecutor(max_workers=10) as executor:
-        process_func = partial(concurrent_api_calls, is_retired=is_retired)
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        process_func = partial(concurrent_api_calls, is_retired=is_retired,
+                               rate_limit_attempts=rate_limit_attempts)
         # ⚠ SUBMITTED IN CHUNKS, not in one executor.map over the whole list.
         #
         # executor.map submits EVERY future up front and has no back-pressure:
@@ -634,7 +697,9 @@ def get_concurrent_api_results_allowing_retired(url_list: list, is_retired, max_
     return results, retired_urls
 
 
-def stream_concurrent_api_results_to_jsonl(url_list: list, jsonl_path: str) -> int:
+def stream_concurrent_api_results_to_jsonl(url_list: list, jsonl_path: str,
+                                           max_workers: int = 10,
+                                           rate_limit_attempts=None) -> int:
     """
     Fetch concurrently and write each result to `jsonl_path` as it arrives.
 
@@ -656,7 +721,9 @@ def stream_concurrent_api_results_to_jsonl(url_list: list, jsonl_path: str) -> i
     written = 0
     try:
         with open(partial_path, 'w') as f:
-            for result in _iter_concurrent_api_results(url_list):
+            for result in _iter_concurrent_api_results(
+                    url_list, max_workers=max_workers,
+                    rate_limit_attempts=rate_limit_attempts):
                 f.write(json.dumps(result))
                 f.write('\n')
                 written += 1
