@@ -4,6 +4,16 @@ from sagerx import get_rxcuis, load_df_to_pg, stream_concurrent_api_results_to_j
 from common_dag_tasks import get_data_folder
 import logging
 
+# RxNav answered HTTP 429 for 420 of 125,375 calls after three tries on
+# 2026-12-15, and one skipped concept fails the run on purpose (a partial
+# classification set is worse than none). So: fewer parallel callers than the
+# shared default of 10, and a much larger budget for 429 only, each wait
+# backed off with jitter and floored by Retry-After (`_rate_limit_delay`).
+# The fail-on-partial rule is unchanged: a concept still limited after all of
+# these tries still fails the task.
+RXCLASS_MAX_WORKERS = 4
+RXCLASS_RATE_LIMIT_ATTEMPTS = 8
+
 def create_url_list(rxcui_list:list)-> list:
     urls=[]
 
@@ -49,7 +59,11 @@ def extract(dag_id:str) -> str:
     # The writer is atomic: a skipped concept still fails the task (partial
     # classification data is worse than none), and on any failure the half
     # written file is removed and the last good data.jsonl is left untouched.
-    written = stream_concurrent_api_results_to_jsonl(url_list, file_path_str)
+    written = stream_concurrent_api_results_to_jsonl(
+        url_list, file_path_str,
+        max_workers=RXCLASS_MAX_WORKERS,
+        rate_limit_attempts=RXCLASS_RATE_LIMIT_ATTEMPTS,
+    )
 
     print(f"Extraction Completed! {written} results saved to file: {file_path_str}")
 

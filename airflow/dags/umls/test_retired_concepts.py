@@ -52,7 +52,7 @@ UTS = "https://uts-ws.nlm.nih.gov/rest"
 
 LOADED = (
     "_API_KEY_IN_URL", "redact_url", "RetiredConcept", "_http_error_body",
-    "concurrent_api_calls", "_FETCH_CHUNK", "_iter_concurrent_api_results",
+    "_rate_limit_delay", "concurrent_api_calls", "_FETCH_CHUNK", "_iter_concurrent_api_results",
     "get_concurrent_api_results", "get_concurrent_api_results_allowing_retired",
 )
 
@@ -205,7 +205,8 @@ def main():
 
     ns, rec, calls, r = run_one(REL, [("http_code", 429, "")])
     check("10 a sustained 429 fails after 3 attempts, backing off",
-          r is None and calls == 3 and rec.sleeps == [1, 2, 4], f"{r!r} calls={calls} sleeps={rec.sleeps}")
+          r is None and calls == 3 and len(rec.sleeps) == 2
+          and 0.5 <= rec.sleeps[0] <= 1 and 1 <= rec.sleeps[1] <= 2, f"{r!r} calls={calls} sleeps={rec.sleeps}")
 
     ns, rec, calls, r = run_one(REL, [("http_code", 429, ""), OK])
     check("11 a 429 then a 200 succeeds", isinstance(r, dict) and calls == 2, f"{r!r} calls={calls}")
