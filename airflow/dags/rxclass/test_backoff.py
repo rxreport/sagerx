@@ -183,6 +183,10 @@ def main():
           "max_workers=RXCLASS_MAX_WORKERS" in src and "rate_limit_attempts=RXCLASS_RATE_LIMIT_ATTEMPTS" in src
           and "RXCLASS_MAX_WORKERS = 4" in src and "RXCLASS_RATE_LIMIT_ATTEMPTS = 8" in src)
 
+    # 11. the monthly and a manual run can never overlap (they share RxNav's rate limit)
+    dag_src = (HERE / "dag.py").read_text()
+    check("17 the rxclass DAG allows ONE active run at a time", "max_active_runs=1" in dag_src)
+
     total = len(passed) + len(failed)
     if failed:
         print("FAIL %d of %d:" % (len(failed), total))
