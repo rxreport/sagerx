@@ -2,6 +2,7 @@ from airflow.decorators import task
 import pandas as pd
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
@@ -14,6 +15,44 @@ from common_dag_tasks import get_data_folder
 
 logger = logging.getLogger(__name__)
 
+# The load REPLACES sagerx_lake.atc_ddd, so what reaches it has to be the whole
+# index. WHO revises ATC/DDD once a year, changing a few dozen of its thousands
+# of rows, so losing more than a tenth in one run is a broken scrape (a blocked
+# source, a changed page), never an update. If WHO really does shrink it that
+# much, TRUNCATE sagerx_lake.atc_ddd by hand and run the DAG again: the floor
+# is measured against what is in the table.
+MIN_ROWS_FRACTION = 0.9
+
+
+class ATCScrapeError(RuntimeError):
+    """A page could not be fetched or parsed. The run must fail: skipping it
+    would load an index with a branch missing over the complete one."""
+
+
+def check_replacement(new_rows: int, current_rows: int) -> None:
+    """Raise unless a result of new_rows may replace current_rows."""
+    if new_rows == 0:
+        raise ATCScrapeError(
+            "scraped 0 ATC DDD rows: refusing to replace sagerx_lake.atc_ddd with an empty table"
+        )
+    floor = current_rows * MIN_ROWS_FRACTION
+    if new_rows < floor:
+        raise ATCScrapeError(
+            f"scraped {new_rows} ATC DDD rows but sagerx_lake.atc_ddd holds {current_rows}: "
+            f"refusing to replace it with fewer than {MIN_ROWS_FRACTION:.0%} of that"
+        )
+
+
+def current_row_count() -> int:
+    """Rows in sagerx_lake.atc_ddd now; 0 when the table does not exist yet."""
+    from sagerx import run_query_to_df
+
+    exists = run_query_to_df("SELECT to_regclass('sagerx_lake.atc_ddd') IS NOT NULL AS present")
+    if not bool(exists["present"].iloc[0]):
+        return 0
+    counted = run_query_to_df("SELECT count(*) AS n FROM sagerx_lake.atc_ddd")
+    return int(counted["n"].iloc[0])
+
 
 class ATCScraper:
     def __init__(self):
@@ -21,7 +60,10 @@ class ATCScraper:
         self.atc_roots = ['A', 'B', 'C', 'D', 'G', 'H', 'J', 'L', 'M', 'N', 'P', 'R', 'S', 'V']
         
         self.session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20)
+        # A single dropped connection must not fail a run of over a thousand
+        # pages; anything that survives these retries does.
+        retry = Retry(total=4, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504))
+        adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20, max_retries=retry)
         self.session.mount('http://', adapter)
         self.session.mount('https://', adapter)
         
@@ -45,16 +87,21 @@ class ATCScraper:
         try:
             response = self.session.get(url, timeout=20)
             response.raise_for_status()
-            return response.text
         except requests.exceptions.RequestException as e:
-            logger.error(f"Request failed for {code} at {url}: {e}")
-            return ""
+            raise ATCScrapeError(f"request failed for {code} at {url}: {e}") from e
+        if not response.text:
+            raise ATCScrapeError(f"empty response for {code} at {url}")
+        return response.text
+
+    def parse_page(self, html: str, code: str):
+        """The parsed page. A 200 with no #content (a block or error page) raises."""
+        soup = BeautifulSoup(html, 'html.parser')
+        if not soup.select_one("#content"):
+            raise ATCScrapeError(f"page {code} has no #content: blocked, or the site changed")
+        return soup
 
     def parse_subcodes(self, html: str, parent_code: str) -> pd.DataFrame:
-        if not html:
-            return pd.DataFrame()
-            
-        soup = BeautifulSoup(html, 'html.parser')
+        soup = self.parse_page(html, parent_code)
         content_p = soup.select_one("#content > p:nth-of-type(2)") 
         
         if not content_p:
@@ -104,10 +151,7 @@ class ATCScraper:
         return pd.DataFrame(data)
     
     def parse_ddd_table(self, html: str, page_code: str) -> pd.DataFrame:
-        if not html:
-            return pd.DataFrame()
-
-        soup = BeautifulSoup(html, 'html.parser')
+        soup = self.parse_page(html, page_code)
         
         table = soup.select_one("#content ul li table") 
         if not table: table = soup.select_one("#content table")
@@ -116,48 +160,43 @@ class ATCScraper:
         if not table:
             return pd.DataFrame()
         
-        try:
-            html_string = str(table)
-            dfs = pd.read_html(StringIO(html_string), header=0)
-            
-            if not dfs:
-                logger.warning(f"Page {page_code}: pd.read_html found no tables from HTML string.")
-                return pd.DataFrame()
-            
-            df = dfs[0]
-            
-            expected_cols_map = {
-                'atc code': 'atc_code', 'name': 'atc_name',
-                'ddd': 'ddd', 'u': 'uom', 'adm.r': 'adm_route', 'note': 'note'
-            }
-            df.columns = df.columns.str.lower().str.strip()
-            df = df.rename(columns=expected_cols_map)
+        html_string = str(table)
+        dfs = pd.read_html(StringIO(html_string), header=0)
+        
+        if not dfs:
+            raise ATCScrapeError(f"page {page_code}: a table that could not be read")
+        
+        df = dfs[0]
+        
+        expected_cols_map = {
+            'atc code': 'atc_code', 'name': 'atc_name',
+            'ddd': 'ddd', 'u': 'uom', 'adm.r': 'adm_route', 'note': 'note'
+        }
+        df.columns = df.columns.str.lower().str.strip()
+        df = df.rename(columns=expected_cols_map)
 
-            if 'atc_code' not in df.columns:
-                logger.error(f"Page {page_code}: 'atc_code' column MISSING after renaming. Cols: {df.columns.tolist()}")
-                return pd.DataFrame()
-            
-            if 'atc_name' in df.columns:
-                df['atc_name'] = df['atc_name'].ffill()
-            df['atc_code'] = df['atc_code'].ffill().astype(str)
+        if 'atc_code' not in df.columns:
+            raise ATCScrapeError(
+                f"page {page_code}: no 'atc_code' column, got {df.columns.tolist()}"
+            )
+        
+        if 'atc_name' in df.columns:
+            df['atc_name'] = df['atc_name'].ffill()
+        df['atc_code'] = df['atc_code'].ffill().astype(str)
 
-            df = df[df['atc_code'].str.len() == 7]
-            if df.empty:
-                return pd.DataFrame()
-            
-            df = df.replace('', np.nan)
-            
-            ddd_columns_to_check = ['ddd', 'uom', 'adm_route', 'note']
-            existing_ddd_cols = [col for col in ddd_columns_to_check if col in df.columns]
-            
-            if existing_ddd_cols:
-                df = df.dropna(subset=existing_ddd_cols, how='all')
-            
-            return df
-            
-        except Exception as e:
-            logger.error(f"Page {page_code}: Error parsing DDD table: {e}", exc_info=True)
+        df = df[df['atc_code'].str.len() == 7]
+        if df.empty:
             return pd.DataFrame()
+        
+        df = df.replace('', np.nan)
+        
+        ddd_columns_to_check = ['ddd', 'uom', 'adm_route', 'note']
+        existing_ddd_cols = [col for col in ddd_columns_to_check if col in df.columns]
+        
+        if existing_ddd_cols:
+            df = df.dropna(subset=existing_ddd_cols, how='all')
+        
+        return df
     
     def scrape_code_iterative(self, root_code: str) -> pd.DataFrame:
         all_data_for_root = []
@@ -175,28 +214,23 @@ class ATCScraper:
                 logger.warning(f"Max depth {max_depth} reached for {current_code}, stopping branch.")
                 continue
             
-            try:
-                html_content = self.fetch_page(current_code)
-                if not html_content:
-                    continue
+            html_content = self.fetch_page(current_code)
+            current_atc_level = self.get_atc_level(current_code)
 
-                current_atc_level = self.get_atc_level(current_code)
-                
-                if current_atc_level in [1, 2, 3]:
-                    subcodes_df = self.parse_subcodes(html_content, current_code)
-                    if not subcodes_df.empty:
-                        for _, row in subcodes_df.iterrows():
-                            subcode = row['atc_code']
-                            if subcode not in visited_codes:
-                                queue.append((subcode, depth + 1))
-                
-                elif current_atc_level == 4:
-                    ddd_df = self.parse_ddd_table(html_content, current_code)
-                    if not ddd_df.empty:
-                        all_data_for_root.append(ddd_df)
+            if current_atc_level in [1, 2, 3]:
+                subcodes_df = self.parse_subcodes(html_content, current_code)
+                if current_atc_level == 1 and subcodes_df.empty:
+                    raise ATCScrapeError(f"root {current_code} lists no groups")
+                if not subcodes_df.empty:
+                    for _, row in subcodes_df.iterrows():
+                        subcode = row['atc_code']
+                        if subcode not in visited_codes:
+                            queue.append((subcode, depth + 1))
 
-            except Exception as e:
-                logger.error(f"Unhandled error scraping {current_code}: {e}", exc_info=True)
+            elif current_atc_level == 4:
+                ddd_df = self.parse_ddd_table(html_content, current_code)
+                if not ddd_df.empty:
+                    all_data_for_root.append(ddd_df)
         
         return pd.concat(all_data_for_root, ignore_index=True) if all_data_for_root else pd.DataFrame()
     
@@ -213,16 +247,13 @@ class ATCScraper:
             
             for future in as_completed(future_to_root_code):
                 root_code_val = future_to_root_code[future]
-                try:
-                    data_from_root = future.result()
-                    if data_from_root is not None and not data_from_root.empty:
-                        all_scraped_data.append(data_from_root)
-                        logger.info(f"Completed {root_code_val}: {len(data_from_root)} DDD entries found.")
-                    else:
-                        logger.info(f"Completed {root_code_val}: No DDD entries found.")
-                except Exception as e:
-                    logger.error(f"Error processing root {root_code_val}: {e}")
-                    logger.error(f"Exception from worker for root {root_code_val}", exc_info=True)
+                # result() re-raises a worker's failure: one lost root fails the run.
+                data_from_root = future.result()
+                if data_from_root is not None and not data_from_root.empty:
+                    all_scraped_data.append(data_from_root)
+                    logger.info(f"Completed {root_code_val}: {len(data_from_root)} DDD entries found.")
+                else:
+                    logger.info(f"Completed {root_code_val}: No DDD entries found.")
         
         if all_scraped_data:
             logger.info("Combining and cleaning all scraped data...")
@@ -280,6 +311,8 @@ def load(file_path_str: str):
     
     print(f'DataFrame created of {len(df)} length.')
     print(f'Columns: {df.columns.tolist()}')
+    
+    check_replacement(len(df), current_row_count())
     
     # Load to PostgreSQL
     load_df_to_pg(df, "sagerx_lake", "atc_ddd", "replace", index=False)

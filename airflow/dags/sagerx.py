@@ -249,6 +249,13 @@ def load_df_to_pg(df,schema_name:str,table_name:str,if_exists:str,dtype_name:str
     from airflow.hooks.postgres_hook import PostgresHook
     import sqlalchemy
 
+    # A replace drops the table first, so an empty result would wipe it and the
+    # DAG would still succeed. Refuse before anything is dropped.
+    if if_exists == 'replace' and len(df) == 0:
+        raise ValueError(
+            f"refusing to replace {schema_name}.{table_name} with an empty table"
+        )
+
     pg_hook = PostgresHook(postgres_conn_id="postgres_default")
     engine = pg_hook.get_sqlalchemy_engine()
 
